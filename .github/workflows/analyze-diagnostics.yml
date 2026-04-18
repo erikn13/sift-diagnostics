@@ -63,12 +63,10 @@ jobs:
           echo "Searching in: $SEARCH_PATHS"
           echo "search_paths=$SEARCH_PATHS" >> $GITHUB_OUTPUT
       
-      - name: Analyze with Claude
+      - name: Analyze with GitHub Copilot
         id: analyze
-        env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
-          # Prepare context for Claude
+          # Prepare context
           ISSUE_BODY=$(cat diagnostic.txt)
           
           # Get relevant code files
@@ -100,29 +98,25 @@ jobs:
           Format your response as markdown.
           PROMPT_EOF
           
-          # Create request JSON
+          # Create request JSON for GitHub Copilot API
           jq -n \
-            --arg model "claude-3-5-sonnet-20241022" \
-            --argjson max_tokens 4096 \
             --arg prompt "$(cat prompt.txt)\n\nDiagnostic Report:\n$ISSUE_BODY\n\nRelevant Code Context:\n$CODE_CONTEXT" \
             '{
-              model: $model,
-              max_tokens: $max_tokens,
               messages: [{
                 role: "user",
                 content: $prompt
-              }]
+              }],
+              model: "gpt-4o"
             }' > request.json
           
-          # Call Claude API
-          RESPONSE=$(curl -s https://api.anthropic.com/v1/messages \
+          # Call GitHub Copilot API
+          RESPONSE=$(curl -s https://api.githubcopilot.com/chat/completions \
             -H "Content-Type: application/json" \
-            -H "x-api-key: $ANTHROPIC_API_KEY" \
-            -H "anthropic-version: 2023-06-01" \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
             -d @request.json)
           
           # Extract analysis from response
-          ANALYSIS=$(echo "$RESPONSE" | jq -r '.content[0].text // "Failed to analyze"')
+          ANALYSIS=$(echo "$RESPONSE" | jq -r '.choices[0].message.content // "Failed to analyze"')
           
           # Save analysis to file
           echo "$ANALYSIS" > ../analysis.md

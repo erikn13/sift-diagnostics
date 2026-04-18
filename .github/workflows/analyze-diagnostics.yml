@@ -1,0 +1,172 @@
+name: Analyze Diagnostic Reports
+
+on:
+  issues:
+    types: [opened, labeled]
+
+jobs:
+  analyze:
+    # Only run on issues with the 'diagnostic' label
+    if: contains(github.event.issue.labels.*.name, 'diagnostic')
+    runs-on: ubuntu-latest
+    
+    permissions:
+      issues: write
+      contents: read
+      pull-requests: write
+    
+    steps:
+      - name: Checkout private repo
+        uses: actions/checkout@v4
+        with:
+          repository: erikn13/mail-assistant
+          token: ${{ secrets.PRIVATE_REPO_PAT }}
+          path: mail-assistant
+      
+      - name: Parse diagnostic report
+        id: parse
+        run: |
+          # Extract error type from issue title
+          ERROR_TYPE=$(echo "${{ github.event.issue.title }}" | grep -oP '\[\K[^\]]+' || echo "unknown")
+          echo "error_type=$ERROR_TYPE" >> $GITHUB_OUTPUT
+          
+          # Extract key information from issue body
+          echo "Parsing diagnostic report..."
+          echo "${{ github.event.issue.body }}" > diagnostic.txt
+          
+      - name: Search relevant code
+        id: search
+        run: |
+          cd mail-assistant
+          
+          # Search for relevant files based on error type
+          ERROR_TYPE="${{ steps.parse.outputs.error_type }}"
+          
+          case "$ERROR_TYPE" in
+            *SWIFTDATA*|*MIGRATION*)
+              SEARCH_PATHS="Sift/Sift/Models Sift/Sift/SiftApp.swift"
+              ;;
+            *EXTRACTION*)
+              SEARCH_PATHS="Sift/Sift/Services/Extraction"
+              ;;
+            *EMAIL*|*FETCH*)
+              SEARCH_PATHS="Sift/Sift/Services/Email"
+              ;;
+            *NETWORK*)
+              SEARCH_PATHS="Sift/Sift/Services"
+              ;;
+            *)
+              SEARCH_PATHS="Sift/Sift"
+              ;;
+          esac
+          
+          echo "Searching in: $SEARCH_PATHS"
+          echo "search_paths=$SEARCH_PATHS" >> $GITHUB_OUTPUT
+      
+      - name: Analyze with Claude
+        id: analyze
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          # Prepare context for Claude
+          ISSUE_BODY=$(cat diagnostic.txt)
+          
+          # Get relevant code files
+          cd mail-assistant
+          SEARCH_PATHS="${{ steps.search.outputs.search_paths }}"
+          
+          # Collect relevant code (limit to prevent token overflow)
+          CODE_CONTEXT=""
+          for path in $SEARCH_PATHS; do
+            if [ -f "$path" ]; then
+              CODE_CONTEXT="$CODE_CONTEXT\n\n### File: $path\n\`\`\`swift\n$(head -n 100 $path)\n\`\`\`"
+            elif [ -d "$path" ]; then
+              for file in $(find "$path" -name "*.swift" -type f | head -n 5); do
+                CODE_CONTEXT="$CODE_CONTEXT\n\n### File: $file\n\`\`\`swift\n$(head -n 100 $file)\n\`\`\`"
+              done
+            fi
+          done
+          
+          # Create prompt file
+          cat > prompt.txt << 'PROMPT_EOF'
+          You are an expert iOS developer analyzing a crash report from the Sift app.
+          
+          Please analyze this error and provide:
+          1. Root cause analysis
+          2. Suggested fix (with code if applicable)
+          3. Prevention strategies
+          4. Severity assessment (critical/high/medium/low)
+          
+          Format your response as markdown.
+          PROMPT_EOF
+          
+          # Create request JSON
+          jq -n \
+            --arg model "claude-3-5-sonnet-20241022" \
+            --argjson max_tokens 4096 \
+            --arg prompt "$(cat prompt.txt)\n\nDiagnostic Report:\n$ISSUE_BODY\n\nRelevant Code Context:\n$CODE_CONTEXT" \
+            '{
+              model: $model,
+              max_tokens: $max_tokens,
+              messages: [{
+                role: "user",
+                content: $prompt
+              }]
+            }' > request.json
+          
+          # Call Claude API
+          RESPONSE=$(curl -s https://api.anthropic.com/v1/messages \
+            -H "Content-Type: application/json" \
+            -H "x-api-key: $ANTHROPIC_API_KEY" \
+            -H "anthropic-version: 2023-06-01" \
+            -d @request.json)
+          
+          # Extract analysis from response
+          ANALYSIS=$(echo "$RESPONSE" | jq -r '.content[0].text // "Failed to analyze"')
+          
+          # Save analysis to file
+          echo "$ANALYSIS" > ../analysis.md
+          echo "Analysis complete"
+      
+      - name: Comment on issue
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+            const analysis = fs.readFileSync('analysis.md', 'utf8');
+            
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: `## 🤖 Automated Analysis\n\n${analysis}\n\n---\n\n*This analysis was generated by Claude AI. Please review before implementing any suggested fixes.*`
+            });
+      
+      - name: Add labels based on severity
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+            const analysis = fs.readFileSync('analysis.md', 'utf8');
+            
+            const labels = [];
+            if (analysis.toLowerCase().includes('critical')) {
+              labels.push('severity: critical');
+            } else if (analysis.toLowerCase().includes('high')) {
+              labels.push('severity: high');
+            } else if (analysis.toLowerCase().includes('medium')) {
+              labels.push('severity: medium');
+            } else {
+              labels.push('severity: low');
+            }
+            
+            if (labels.length > 0) {
+              await github.rest.issues.addLabels({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                labels: labels
+              });
+            }
